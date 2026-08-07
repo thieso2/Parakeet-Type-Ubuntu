@@ -5,8 +5,8 @@
     "format": "{icon}",
     "format-icons": {
       "off": "󰍭",
-      "idle": "",
-      "recording": "󰍬",
+      "idle": "󰍬",
+      "recording": "󰑊",
       "transcribing": "󰔟"
     },
     "interval": 10,
