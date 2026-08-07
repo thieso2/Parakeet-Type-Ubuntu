@@ -1,0 +1,63 @@
+#!/bin/bash
+# Waybar status for Parakeet dictation.
+#
+# Emits one JSON object describing the current state.  The module is driven by
+# a realtime signal (RTMIN+11) that the app raises on every state change, with
+# a slow interval as a backstop in case the app dies without tidying up.
+#
+# States: off (not running) | idle | recording | transcribing
+
+STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/parakeet-dictation.state"
+PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/parakeet-dictation.pid"
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/parakeet-dictation/config.json"
+
+running=0
+pid=""
+if [ -r "$PID_FILE" ]; then
+    pid=$(cat "$PID_FILE" 2>/dev/null)
+    # Confirm the PID is really the app — PIDs get recycled.
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] &&
+       tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "dictation_app\.py"; then
+        running=1
+    fi
+fi
+
+if [ "$running" -eq 1 ]; then
+    state=$(cat "$STATE_FILE" 2>/dev/null)
+    case "$state" in
+        recording|transcribing|idle) ;;
+        *) state="idle" ;;
+    esac
+else
+    state="off"
+fi
+
+model="desktop"
+typer="wtype"
+if [ -r "$CONFIG" ]; then
+    model=$(jq -r '.model_profile // "desktop"' "$CONFIG" 2>/dev/null)
+    typer=$(jq -r '.typer // "wtype"' "$CONFIG" 2>/dev/null)
+fi
+
+# printf, not a plain string: jq --arg would encode a literal backslash-n and
+# Waybar would render "\n" instead of breaking the line.
+case "$state" in
+    off)
+        printf -v tooltip 'Parakeet dictation: not running\n\nSuper + D to start'
+        ;;
+    idle)
+        printf -v tooltip 'Parakeet dictation: ready (pid %s)\nModel: %s | Typing: %s\n\nSuper + D to dictate\nRight-click for settings' \
+            "$pid" "$model" "$typer"
+        ;;
+    recording)
+        printf -v tooltip 'Parakeet dictation: RECORDING\nModel: %s | Typing: %s\n\nSuper + D to stop' \
+            "$model" "$typer"
+        ;;
+    transcribing)
+        printf -v tooltip 'Parakeet dictation: transcribing…\nModel: %s | Typing: %s' \
+            "$model" "$typer"
+        ;;
+esac
+
+jq -nc --arg s "$state" --arg t "$tooltip" \
+    '{text: "", alt: $s, class: $s, tooltip: $t}'

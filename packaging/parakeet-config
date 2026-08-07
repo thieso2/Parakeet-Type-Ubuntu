@@ -1,0 +1,208 @@
+#!/bin/bash
+# Parakeet dictation settings — a small gum TUI in the Omarchy style.
+#
+# Launched from the Waybar module (right click) via
+#   omarchy-launch-floating-terminal-with-presentation parakeet-config
+# but works standalone in any terminal too.
+
+set -uo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/parakeet-dictation"
+CONFIG="$CONFIG_DIR/config.json"
+PID_FILE="${XDG_RUNTIME_DIR:-/tmp}/parakeet-dictation.pid"
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/parakeet-dictation.log"
+MODELS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/parakeet-dictation/models"
+
+mkdir -p "$CONFIG_DIR"
+[ -s "$CONFIG" ] || echo '{}' > "$CONFIG"
+
+# --- helpers ---------------------------------------------------------------
+
+get() { jq -r --arg k "$1" --arg d "$2" '.[$k] // $d' "$CONFIG" 2>/dev/null; }
+
+set_val() { # key, value, json|str
+    local tmp
+    tmp=$(mktemp)
+    if [ "${3:-str}" = "json" ]; then
+        jq --arg k "$1" --argjson v "$2" '.[$k] = $v' "$CONFIG" > "$tmp"
+    else
+        jq --arg k "$1" --arg v "$2" '.[$k] = $v' "$CONFIG" > "$tmp"
+    fi
+    mv "$tmp" "$CONFIG"
+}
+
+header() { gum style --bold --foreground 4 "$1"; }
+note()   { gum style --faint "$1"; }
+
+app_pid() {
+    [ -r "$PID_FILE" ] || return 1
+    local pid; pid=$(cat "$PID_FILE" 2>/dev/null)
+    [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] &&
+        tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "dictation_app\.py" &&
+        echo "$pid"
+}
+
+restart_prompt() {
+    local pid; pid=$(app_pid) || { note "Saved. Takes effect next start."; return; }
+    if gum confirm "Restart Parakeet now to apply?"; then
+        kill "$pid" 2>/dev/null
+        sleep 1
+        setsid parakeet-dictation >> "$LOG" 2>&1 &
+        note "Restarted."
+    else
+        note "Saved. Restart Parakeet to apply."
+    fi
+}
+
+# --- screens ---------------------------------------------------------------
+
+choose_model() {
+    header "󰧑  Model profile"
+    note "Larger models are more accurate but slower to load and heavier on RAM."
+    local cur; cur=$(get model_profile desktop)
+    local pick
+    pick=$(gum choose --header "Current: $cur" \
+        "desktop    — Parakeet TDT 0.6B, most accurate (639 MB)" \
+        "laptop     — Canary 180M Flash, light and fast (198 MB)" \
+        "streaming  — Nemotron 0.6B, types as you speak (631 MB)") || return
+    local id; id=$(echo "$pick" | awk '{print $1}')
+    set_val model_profile "$id"
+
+    if [ ! -d "$MODELS_DIR/$id" ]; then
+        note "Model '$id' is not downloaded yet."
+        if gum confirm "Download it now?"; then
+            gum spin --title "Downloading $id model…" -- \
+                parakeet-download-models "$id" || note "Download failed."
+        fi
+    fi
+    restart_prompt
+}
+
+choose_typer() {
+    header "󰌌  Text injection"
+    note "How transcribed text is put into the focused window."
+    local cur; cur=$(get typer wtype)
+    local pick
+    pick=$(gum choose --header "Current: $cur" \
+        "wtype      — Wayland virtual keyboard (recommended)" \
+        "clipboard  — copy then paste with Ctrl+V" \
+        "ydotool    — uinput daemon, needs setup") || return
+    set_val typer "$(echo "$pick" | awk '{print $1}')"
+    restart_prompt
+}
+
+microphone() {
+    header "󰍬  Microphone"
+    local src; src=$(pactl get-default-source 2>/dev/null)
+    local vol; vol=$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | awk '{print $2}')
+    echo "Source: $src"
+    echo "Volume: $vol"
+    echo
+    note "Measuring input level for 3 seconds — speak normally…"
+    parakeet-mic-level 3
+    echo
+    note "Healthy speech is roughly peak 0.3-0.8, rms 0.02-0.1."
+    note "peak at 1.000 means clipping: the audio is destroyed before the model sees it."
+    echo
+    local pick
+    pick=$(gum choose "Set gain to 25% (recommended)" "Set gain to 40%" \
+                      "Set gain to 60%" "Enter a value" "Measure again" "Back") || return
+    case "$pick" in
+        "Set gain to 25%"*) wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.25 ;;
+        "Set gain to 40%")  wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.40 ;;
+        "Set gain to 60%")  wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.60 ;;
+        "Enter a value")
+            local v; v=$(gum input --placeholder "0.25" --header "Volume (0.0 - 1.0)") || return
+            [ -n "$v" ] && wpctl set-volume @DEFAULT_AUDIO_SOURCE@ "$v" ;;
+        "Measure again") microphone; return ;;
+        *) return ;;
+    esac
+    note "Gain set. Note this is a PipeWire runtime setting and resets on reboot."
+}
+
+behaviour() {
+    header "󰒓  Behaviour"
+    local fillers beeps night threads toasts
+    fillers=$(get filter_fillers true)
+    beeps=$(get beep_volume 0.5)
+    night=$(get night_mode true)
+    threads=$(get num_threads 8)
+    toasts=$(get notifications true)
+    local pick
+    pick=$(gum choose \
+        "󰈲  Filler stripping : $fillers" \
+        "󰂞  Beep volume      : $beeps" \
+        "󰖔  Night mode       : $night  (mute beeps 22:00-09:00)" \
+        "󰎟  Start/stop toasts: $toasts" \
+        "󰓅  Decode threads   : $threads" \
+        "󰌍  Back") || return
+    case "$pick" in
+        *"Filler stripping"*)
+            [ "$fillers" = "true" ] && set_val filter_fillers false json \
+                                    || set_val filter_fillers true json ;;
+        *"Beep volume"*)
+            local v; v=$(gum input --value "$beeps" --header "Beep volume (0.0 - 1.0)") || return
+            [ -n "$v" ] && set_val beep_volume "$v" json ;;
+        *"Night mode"*)
+            [ "$night" = "true" ] && set_val night_mode false json \
+                                  || set_val night_mode true json ;;
+        *"Start/stop toasts"*)
+            [ "$toasts" = "true" ] && set_val notifications false json \
+                                   || set_val notifications true json ;;
+        *"Decode threads"*)
+            local v; v=$(gum input --value "$threads" --header "Threads (1 - $(nproc))") || return
+            [ -n "$v" ] && set_val num_threads "$v" json ;;
+        *) return ;;
+    esac
+    restart_prompt
+}
+
+status_screen() {
+    header "󰋼  Status"
+    local pid; pid=$(app_pid) && echo "Running (pid $pid)" || echo "Not running"
+    echo "State   : $(cat "${XDG_RUNTIME_DIR:-/tmp}/parakeet-dictation.state" 2>/dev/null || echo n/a)"
+    echo "Model   : $(get model_profile desktop)"
+    echo "Typing  : $(get typer wtype)"
+    echo "Config  : $CONFIG"
+    echo "Log     : $LOG"
+    echo "Models  : $MODELS_DIR"
+    echo
+    gum choose "Show last 20 log lines" "Back" | grep -q "log lines" &&
+        { echo; tail -20 "$LOG" 2>/dev/null || note "No log yet."; echo;
+          gum input --placeholder "press enter to continue" >/dev/null; }
+}
+
+# --- main loop -------------------------------------------------------------
+
+first=1
+while true; do
+    # Don't clear on the first pass: the Omarchy presentation wrapper has just
+    # drawn its logo above us and wiping it looks like the launcher failed.
+    [ "$first" = 1 ] && first=0 || clear
+    gum style --border rounded --padding "0 2" --border-foreground 4 \
+        "Parakeet Dictation" "on-device voice typing"
+
+    state=$(cat "${XDG_RUNTIME_DIR:-/tmp}/parakeet-dictation.state" 2>/dev/null)
+    app_pid >/dev/null || state="not running"
+    note "State: ${state:-idle}   Model: $(get model_profile desktop)   Typing: $(get typer wtype)"
+    echo
+
+    # Nerd Font glyphs — the Omarchy terminal font (JetBrainsMono Nerd Font)
+    # has them.  Matching is on the label, so the icon can change freely.
+    choice=$(gum choose \
+        "󰧑  Model profile" \
+        "󰌌  Text injection" \
+        "󰍬  Microphone" \
+        "󰒓  Behaviour" \
+        "󰋼  Status & log" \
+        "󰗼  Quit") || exit 0
+
+    case "$choice" in
+        *"Model profile")  choose_model ;;
+        *"Text injection") choose_typer ;;
+        *"Microphone")     microphone ;;
+        *"Behaviour")      behaviour ;;
+        *"Status & log")   status_screen ;;
+        *"Quit")           exit 0 ;;
+    esac
+done

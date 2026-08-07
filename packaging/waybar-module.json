@@ -1,0 +1,27 @@
+{
+  "custom/parakeet": {
+    "exec": "parakeet-waybar-status",
+    "return-type": "json",
+    "format": "{icon}",
+    "format-icons": {
+      "off": "󰍭",
+      "idle": "",
+      "recording": "󰍬",
+      "transcribing": "󰔟"
+    },
+    "interval": 10,
+    "signal": 11,
+    "tooltip": true,
+    "on-click": "parakeet-toggle",
+    "on-click-right": "omarchy-launch-floating-terminal-with-presentation parakeet-config"
+  },
+
+  "_style.css": [
+    "#custom-parakeet { min-width: 12px; margin: 0 0 0 7.5px; }",
+    "#custom-parakeet.off { opacity: 0.35; }",
+    "#custom-parakeet.recording { color: #a55555; }",
+    "#custom-parakeet.transcribing { color: #a58855; }"
+  ],
+
+  "_note": "Add \"custom/parakeet\" to modules-center. `parakeet-waybar-install` does this automatically."
+}

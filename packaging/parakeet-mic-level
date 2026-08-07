@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+"""Measure microphone level for N seconds and print peak/rms.
+
+A clipped input decodes to junk like 'Mm.' or 'H', which reads as a model
+failure until you can see the numbers — so make them easy to see.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.environ.get("PARAKEET_PREFIX", "/opt/parakeet-dictation") + "/lib")
+
+import numpy as np
+import sounddevice as sd
+import time
+
+SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 3.0
+RATE = 16000
+
+peak = 0.0
+acc = 0.0
+n = 0
+t0 = time.monotonic()
+with sd.InputStream(channels=1, dtype="float32", samplerate=RATE, blocksize=1600) as s:
+    while time.monotonic() - t0 < SECONDS:
+        a, _ = s.read(1600)
+        a = a.reshape(-1)
+        n += len(a)
+        peak = max(peak, float(np.abs(a).max()))
+        acc += float((a ** 2).sum())
+
+rms = (acc / n) ** 0.5 if n else 0.0
+bar = "#" * min(40, int(peak * 40))
+print(f"  peak {peak:6.3f}  |{bar:<40}|")
+print(f"  rms  {rms:6.4f}")
+
+if peak >= 0.99:
+    print("  -> CLIPPING. Lower the gain or transcription will be garbage.")
+elif rms < 0.001:
+    print("  -> Very quiet. Raise the gain or check the selected source.")
+else:
+    print("  -> Level looks usable.")

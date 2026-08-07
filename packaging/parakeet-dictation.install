@@ -1,0 +1,35 @@
+post_install() {
+    cat <<'EOF'
+
+  Parakeet Dictation installed.
+
+  1. Download a model (639 MB for the default desktop profile):
+       parakeet-download-models desktop
+
+  2. Add the Waybar module:
+       parakeet-waybar-install
+
+  3. Bind a key in ~/.config/hypr/bindings.conf:
+       bindd = SUPER, D, Dictation (toggle), exec, parakeet-toggle
+
+  Settings TUI:  parakeet-config
+  Check the mic:  parakeet-mic-level
+
+  Note: global hotkeys inside the app do not work on Wayland (pynput reads
+  X11 only). Use the compositor keybind above.
+
+  For the modifier guard to work, your user must be in the 'input' group:
+       sudo usermod -aG input "$USER"
+
+EOF
+}
+
+post_upgrade() {
+    echo "  Restart Parakeet to pick up the new version: pkill -f dictation_app.py"
+}
+
+post_remove() {
+    echo "  Config, models and logs were left in place:"
+    echo "    ~/.config/parakeet-dictation  ~/.local/share/parakeet-dictation"
+    echo "  Remove the Waybar module with: parakeet-waybar-install --remove (before uninstall)"
+}

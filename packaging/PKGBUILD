@@ -1,0 +1,98 @@
+# Maintainer: local build
+#
+# Self-contained package: the Python dependencies that Arch does not ship
+# (sherpa-onnx, ten-vad, sounddevice, pynput) are vendored under
+# /opt/parakeet-dictation/lib and put on PYTHONPATH by the launcher.
+#
+# NOTE: that directory contains compiled extensions built against the Python
+# in use at build time.  Rebuild this package after a major Python upgrade.
+
+pkgname=parakeet-dictation
+pkgver=1.3.0
+pkgrel=3
+pkgdesc="On-device voice typing for Wayland using Parakeet/NeMo ASR models"
+arch=('x86_64')
+url="https://github.com/danielrosehill/Parakeet-Type-Ubuntu"
+license=('MIT')
+depends=(
+  'python'
+  'python-gobject'          # GTK bindings, deliberately not vendored
+  'gtk3'
+  'libayatana-appindicator' # tray icon
+  'libc++'                  # ten-vad links libc++.so.1
+  'wtype'                   # Wayland text injection
+  'wl-clipboard'            # clipboard injection method
+  'jq'                      # waybar status + config TUI
+  'gum'                     # config TUI
+  'libpulse'                # pactl, for the microphone screen
+  'wireplumber'             # wpctl, for microphone gain
+)
+makedepends=('python-pip')
+optdepends=(
+  'ydotool: alternative text injection method'
+  'waybar: status module (parakeet-waybar-install)'
+)
+options=('!strip' '!debug')
+install="${pkgname}.install"
+
+
+
+build() {
+  # Vendor the Python dependencies.  A venv is deliberately avoided: it bakes
+  # absolute paths into shebangs and pyvenv.cfg, which do not survive being
+  # built inside $pkgdir.  A plain directory on PYTHONPATH relocates cleanly.
+  rm -rf "$srcdir/lib"
+  PIP_REQUIRE_VIRTUALENV=false pip install \
+    --isolated --no-compile --no-cache-dir \
+    --target="$srcdir/lib" \
+    "sherpa-onnx>=1.12" \
+    "sounddevice>=0.4" \
+    "pynput>=1.7" \
+    "numpy" \
+    "ten-vad>=1.0.6" \
+    "evdev" \
+    "requests" \
+    "tqdm"
+}
+
+check() {
+  # The vendored tree must import standalone, without a venv.
+  PYTHONPATH="$srcdir/lib" python3 -c "
+import sherpa_onnx, sounddevice, pynput, numpy, evdev, requests, tqdm
+from ten_vad import TenVad
+TenVad(hop_size=256, threshold=0.5)
+print('vendored deps import OK')
+"
+}
+
+package() {
+  local dest="$pkgdir/opt/$pkgname"
+  install -d "$dest"
+
+  # Application
+  install -Dm644 "$startdir/../dictation_app.py"  "$dest/dictation_app.py"
+  install -Dm644 "$startdir/../models.json"       "$dest/models.json"
+  install -Dm644 "$startdir/../download_models.py" "$dest/download_models.py"
+
+  # Vendored Python dependencies.  check() imports them, which writes
+  # __pycache__ with $srcdir baked into each .pyc — drop those.
+  cp -a "$srcdir/lib" "$dest/lib"
+  find "$dest/lib" -type d -name __pycache__ -prune -exec rm -rf {} +
+
+  # Executables
+  install -Dm755 "$startdir/parakeet-dictation"       "$pkgdir/usr/bin/parakeet-dictation"
+  install -Dm755 "$startdir/parakeet-toggle"          "$pkgdir/usr/bin/parakeet-toggle"
+  install -Dm755 "$startdir/parakeet-config"          "$pkgdir/usr/bin/parakeet-config"
+  install -Dm755 "$startdir/parakeet-mic-level"       "$pkgdir/usr/bin/parakeet-mic-level"
+  install -Dm755 "$startdir/parakeet-waybar-status"   "$pkgdir/usr/bin/parakeet-waybar-status"
+  install -Dm755 "$startdir/parakeet-waybar-install"  "$pkgdir/usr/bin/parakeet-waybar-install"
+  install -Dm755 "$startdir/parakeet-download-models" "$pkgdir/usr/bin/parakeet-download-models"
+
+  # Desktop entry and the Waybar snippet for manual setup
+  install -Dm644 "$startdir/parakeet-dictation.desktop" \
+    "$pkgdir/usr/share/applications/parakeet-dictation.desktop"
+  install -Dm644 "$startdir/waybar-module.json" \
+    "$pkgdir/usr/share/$pkgname/waybar-module.json"
+  install -Dm644 "$startdir/../README.md" \
+    "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

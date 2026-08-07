@@ -73,6 +73,62 @@ def _remove_pid_file():
         pass
 
 
+# Recording state, published for the Waybar module.  The file is the source of
+# truth; the realtime signal just saves the bar from waiting for its next poll.
+STATE_FILE = Path(
+    os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+) / f"{APP_ID}.state"
+WAYBAR_SIGNAL = 11  # matches "signal": 11 on the custom/parakeet module
+
+_current_state = None
+
+
+def set_state(state: str):
+    """Publish idle / recording / transcribing.  Cheap no-op if unchanged."""
+    global _current_state
+    if state == _current_state:
+        return
+    _current_state = state
+    try:
+        STATE_FILE.write_text(state)
+    except OSError as e:
+        log_debug(f"Could not write {STATE_FILE}: {e}")
+        return
+    log_debug(f"State -> {state}")
+    try:
+        subprocess.run(
+            ["pkill", f"-RTMIN+{WAYBAR_SIGNAL}", "waybar"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass  # no waybar running, or no pkill — the file is still correct
+
+
+def _remove_state_file():
+    try:
+        STATE_FILE.unlink()
+    except OSError:
+        pass
+
+
+# Toasts.  The synchronous hint makes mako replace the previous Parakeet toast
+# instead of stacking one per dictation round.
+NOTIFY_TAG = "parakeet-dictation"
+
+
+def notify(body: str, *, icon: str = "audio-input-microphone", urgency: str = "low"):
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "Parakeet", "-u", urgency, "-t", "2000",
+             "-i", icon,
+             "-h", f"string:x-canonical-private-synchronous:{NOTIFY_TAG}",
+             "Parakeet Dictation", body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass  # no notification daemon — not worth interrupting dictation over
+
+
 def _migrate_legacy_models():
     """Move models from APP_DIR/models to the XDG data directory if needed."""
     import shutil
@@ -135,6 +191,9 @@ class AppConfig:
 
     # Language (for models that support it, e.g. Canary)
     language: str = "en"
+
+    # Desktop toasts when dictation starts and stops
+    notifications: bool = True
 
     # Hotkey bindings (pynput format, e.g. "<ctrl>+0", "<alt>+d")
     hotkey_toggle: str = "<ctrl>+0"
@@ -584,6 +643,7 @@ class ASREngine:
         self._paused = False
         self._was_speech = False  # edge-detect VAD transitions for logging
         self._level_warned = False  # warn once per run about clipping/silence
+        self._phrase_count = 0  # transcribed phrases, reported in the stop toast
         self._thread = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()  # set = NOT paused
@@ -728,6 +788,7 @@ class ASREngine:
         is_streaming = self._profile.get("streaming", False)
         self._running = True
         self._level_warned = False
+        self._phrase_count = 0
 
         try:
             if is_streaming:
@@ -736,11 +797,18 @@ class ASREngine:
                 self._run_offline()
         except Exception as e:
             log(f"Engine error: {e}", level="ERROR")
+            if self._config.notifications:
+                notify(str(e), icon="dialog-error", urgency="normal")
             GLib.idle_add(self._on_error, str(e))
         finally:
             self._running = False
             self._was_speech = False
-            log("Recording stopped")
+            set_state("idle")
+            log(f"Recording stopped ({self._phrase_count} phrase(s) transcribed)")
+            if self._config.notifications:
+                n = self._phrase_count
+                notify("Stopped — nothing heard" if n == 0
+                       else f"Stopped — {n} phrase{'s' if n != 1 else ''} typed")
             play_beep_stop(self._config.beep_volume)
 
     def _report_level(self, samples):
@@ -779,6 +847,9 @@ class ASREngine:
             blocksize=samples_per_chunk,
         ) as stream:
             log(f"Recording started (device={device if device is not None else 'default'})")
+            set_state("recording")
+            if self._config.notifications:
+                notify("Listening…")
             play_beep_start(self._config.beep_volume)
             GLib.idle_add(self._on_partial, "")
 
@@ -807,12 +878,15 @@ class ASREngine:
                     dur = len(segment.samples) / SAMPLE_RATE
                     self._report_level(segment.samples)
                     t_dec = time.monotonic()
+                    set_state("transcribing")
                     s = recognizer.create_stream()
                     s.accept_waveform(SAMPLE_RATE, segment.samples)
                     recognizer.decode_stream(s)
                     text = s.result.text.strip()
                     elapsed = time.monotonic() - t_dec
+                    set_state("recording")
                     if text:
+                        self._phrase_count += 1
                         log(f"Transcribed ({dur:.1f}s audio in {elapsed:.2f}s): {text!r}")
                         GLib.idle_add(self._on_text, text)
                     else:
@@ -1045,7 +1119,7 @@ class HotkeyManager:
             log("Wayland session detected: the hotkeys above only fire while an "
                 "X11/Xwayland window has focus.", level="WARN")
             log(f"Use a compositor keybind instead — send SIGUSR1 to pid "
-                f"{os.getpid()} (parakeet-toggle.sh does this; bound to SUPER+D).",
+                f"{os.getpid()} (parakeet-toggle does this; bound to SUPER+D).",
                 level="WARN")
 
     def stop(self):
@@ -2252,6 +2326,9 @@ def main():
         log(f"PID file: {PID_FILE}")
     except OSError as e:
         log(f"Could not write {PID_FILE}: {e}", level="WARN")
+
+    atexit.register(_remove_state_file)
+    set_state("idle")
 
     if os.environ.get("PARAKEET_AUTOSTART", "") not in ("", "0"):
         log("PARAKEET_AUTOSTART set — starting dictation immediately")

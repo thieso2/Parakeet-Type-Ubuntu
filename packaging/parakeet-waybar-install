@@ -1,0 +1,90 @@
+#!/bin/bash
+# Add the Parakeet module to the user's Waybar config (Omarchy layout).
+#
+# Idempotent: re-running updates the module definition in place rather than
+# adding a second copy.  Backs up both files first.
+#
+#   parakeet-waybar-install          add / update
+#   parakeet-waybar-install --remove take it back out
+
+set -euo pipefail
+
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/waybar/config.jsonc"
+CSS="${XDG_CONFIG_HOME:-$HOME/.config}/waybar/style.css"
+STAMP=$(date +%s)
+
+[ -r "$CFG" ] || { echo "No waybar config at $CFG" >&2; exit 1; }
+
+# jq cannot read comments; refuse rather than mangle a commented config.
+if ! jq empty "$CFG" 2>/dev/null; then
+    echo "ERROR: $CFG is not plain JSON (comments?)." >&2
+    echo "Add the module by hand — see /usr/share/parakeet-dictation/waybar-module.json" >&2
+    exit 1
+fi
+
+cp "$CFG" "$CFG.bak.$STAMP"
+cp "$CSS" "$CSS.bak.$STAMP" 2>/dev/null || true
+TMP=$(mktemp)
+
+if [ "${1:-}" = "--remove" ]; then
+    jq 'del(."custom/parakeet")
+        | ."modules-center" = [.["modules-center"][] | select(. != "custom/parakeet")]' \
+        "$CFG" > "$TMP"
+    mv "$TMP" "$CFG"
+    sed -i '/--- parakeet dictation ---/,/--- end parakeet ---/d' "$CSS" 2>/dev/null || true
+    echo "Removed. Backup: $CFG.bak.$STAMP"
+else
+    jq '
+      ."custom/parakeet" = {
+        "exec": "parakeet-waybar-status",
+        "return-type": "json",
+        "format": "{icon}",
+        "format-icons": {
+          "off": "󰍭",
+          "idle": "",
+          "recording": "󰍬",
+          "transcribing": "󰔟"
+        },
+        "interval": 10,
+        "signal": 11,
+        "tooltip": true,
+        "on-click": "parakeet-toggle",
+        "on-click-right": "omarchy-launch-floating-terminal-with-presentation parakeet-config"
+      }
+      | ."modules-center" =
+          (if (."modules-center" | index("custom/parakeet")) then ."modules-center"
+           else ."modules-center" + ["custom/parakeet"] end)
+    ' "$CFG" > "$TMP"
+    mv "$TMP" "$CFG"
+
+    if ! grep -q -- "--- parakeet dictation ---" "$CSS" 2>/dev/null; then
+        cat >> "$CSS" <<'EOF'
+
+/* --- parakeet dictation --- */
+#custom-parakeet {
+  min-width: 12px;
+  margin: 0 0 0 7.5px;
+}
+
+#custom-parakeet.off {
+  opacity: 0.35;
+}
+
+#custom-parakeet.recording {
+  color: #a55555;
+}
+
+#custom-parakeet.transcribing {
+  color: #a58855;
+}
+/* --- end parakeet --- */
+EOF
+    fi
+    echo "Installed. Backup: $CFG.bak.$STAMP"
+fi
+
+if command -v omarchy-restart-waybar >/dev/null; then
+    omarchy-restart-waybar
+else
+    pkill -x waybar 2>/dev/null && setsid waybar >/dev/null 2>&1 &
+fi
