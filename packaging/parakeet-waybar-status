@@ -25,7 +25,7 @@ fi
 if [ "$running" -eq 1 ]; then
     state=$(cat "$STATE_FILE" 2>/dev/null)
     case "$state" in
-        recording|transcribing|idle) ;;
+        recording|transcribing|starting|idle) ;;
         *) state="idle" ;;
     esac
 else
@@ -56,6 +56,9 @@ case "$state" in
     transcribing)
         printf -v tooltip 'Parakeet dictation: transcribing…\nModel: %s | Typing: %s' \
             "$model" "$typer"
+        ;;
+    starting)
+        printf -v tooltip 'Parakeet dictation: starting…\nLoading the %s model' "$model"
         ;;
 esac
 

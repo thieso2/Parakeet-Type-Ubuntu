@@ -122,18 +122,16 @@ microphone() {
 
 behaviour() {
     header "󰒓  Behaviour"
-    local fillers beeps night threads toasts
+    local fillers beeps night threads
     fillers=$(get filter_fillers true)
     beeps=$(get beep_volume 0.5)
     night=$(get night_mode true)
     threads=$(get num_threads 8)
-    toasts=$(get notifications true)
     local pick
     pick=$(gum choose \
         "󰈲  Filler stripping : $fillers" \
         "󰂞  Beep volume      : $beeps" \
         "󰖔  Night mode       : $night  (mute beeps 22:00-09:00)" \
-        "󰎟  Start/stop toasts: $toasts" \
         "󰓅  Decode threads   : $threads" \
         "󰌍  Back") || return
     case "$pick" in
@@ -146,9 +144,6 @@ behaviour() {
         *"Night mode"*)
             [ "$night" = "true" ] && set_val night_mode false json \
                                   || set_val night_mode true json ;;
-        *"Start/stop toasts"*)
-            [ "$toasts" = "true" ] && set_val notifications false json \
-                                   || set_val notifications true json ;;
         *"Decode threads"*)
             local v; v=$(gum input --value "$threads" --header "Threads (1 - $(nproc))") || return
             [ -n "$v" ] && set_val num_threads "$v" json ;;

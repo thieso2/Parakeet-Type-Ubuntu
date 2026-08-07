@@ -192,8 +192,9 @@ class AppConfig:
     # Language (for models that support it, e.g. Canary)
     language: str = "en"
 
-    # Desktop toasts when dictation starts and stops
-    notifications: bool = True
+    # Reserved: start/stop toasts were removed in favour of the Waybar icon.
+    # Errors still toast unconditionally.
+    notifications: bool = False
 
     # Hotkey bindings (pynput format, e.g. "<ctrl>+0", "<alt>+d")
     hotkey_toggle: str = "<ctrl>+0"
@@ -643,7 +644,8 @@ class ASREngine:
         self._paused = False
         self._was_speech = False  # edge-detect VAD transitions for logging
         self._level_warned = False  # warn once per run about clipping/silence
-        self._phrase_count = 0  # transcribed phrases, reported in the stop toast
+        self._phrase_count = 0  # transcribed phrases this run
+        self._recognizer = None  # built once by _get_recognizer, then reused
         self._thread = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()  # set = NOT paused
@@ -665,6 +667,34 @@ class ASREngine:
                 f"Missing model files: {', '.join(missing)}\n"
                 f"Run: python download_models.py {self._config.model_profile}"
             )
+
+    def _get_recognizer(self):
+        """Build the recognizer once and keep it for the life of the engine.
+
+        ONNX Runtime session creation costs ~3s for the desktop profile no
+        matter how warm the page cache is (the 652 MB encoder itself reads in
+        0.4s), so building it per toggle *was* the entire start-up delay.
+        Config changes go through _rebuild_engine, which makes a new engine
+        and therefore drops this cache.
+        """
+        if self._recognizer is None:
+            t = time.monotonic()
+            self._recognizer = self._build_offline_recognizer()
+            log(f"Recognizer ready in {time.monotonic() - t:.1f}s "
+                f"(profile={self._config.model_profile}, "
+                f"threads={self._config.num_threads})")
+        return self._recognizer
+
+    def preload(self):
+        """Warm the recognizer in the background so the first toggle is instant."""
+        def _work():
+            try:
+                self._ensure_models()
+                self._get_recognizer()
+            except Exception as e:
+                log_debug(f"Preload skipped: {e}")
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _build_offline_recognizer(self):
         import sherpa_onnx
@@ -748,6 +778,10 @@ class ASREngine:
     def start(self):
         if self._running:
             return
+        # Publish before spawning the thread: if the recognizer still has to be
+        # built the bar would otherwise sit unchanged for seconds and the
+        # keypress would look ignored.
+        set_state("starting")
         self._stop_event.clear()
         self._pause_event.set()
         self._paused = False
@@ -797,18 +831,15 @@ class ASREngine:
                 self._run_offline()
         except Exception as e:
             log(f"Engine error: {e}", level="ERROR")
-            if self._config.notifications:
-                notify(str(e), icon="dialog-error", urgency="normal")
+            # Errors always toast: the bar just returns to idle, which on its
+            # own is indistinguishable from a normal stop.
+            notify(str(e), icon="dialog-error", urgency="normal")
             GLib.idle_add(self._on_error, str(e))
         finally:
             self._running = False
             self._was_speech = False
             set_state("idle")
             log(f"Recording stopped ({self._phrase_count} phrase(s) transcribed)")
-            if self._config.notifications:
-                n = self._phrase_count
-                notify("Stopped — nothing heard" if n == 0
-                       else f"Stopped — {n} phrase{'s' if n != 1 else ''} typed")
             play_beep_stop(self._config.beep_volume)
 
     def _report_level(self, samples):
@@ -833,11 +864,8 @@ class ASREngine:
                 "that the right source is selected.", level="WARN")
 
     def _run_offline(self):
-        t0 = time.monotonic()
-        recognizer = self._build_offline_recognizer()
-        vad = self._build_vad()
-        log(f"Recognizer ready in {time.monotonic() - t0:.1f}s "
-            f"(profile={self._config.model_profile}, threads={self._config.num_threads})")
+        recognizer = self._get_recognizer()
+        vad = self._build_vad()  # cheap, and it holds per-run audio buffers
         chunk_duration = 0.1
         samples_per_chunk = int(SAMPLE_RATE * chunk_duration)
 
@@ -848,8 +876,6 @@ class ASREngine:
         ) as stream:
             log(f"Recording started (device={device if device is not None else 'default'})")
             set_state("recording")
-            if self._config.notifications:
-                notify("Listening…")
             play_beep_start(self._config.beep_volume)
             GLib.idle_add(self._on_partial, "")
 
@@ -1011,6 +1037,9 @@ class DictationController:
         self._typer.reset_partial()
         if self._status_callback:
             self._status_callback("")
+
+    def preload(self):
+        self._engine.preload()
 
     def toggle(self):
         if self._engine.is_running:
@@ -2334,8 +2363,11 @@ def main():
         log("PARAKEET_AUTOSTART set — starting dictation immediately")
         GLib.idle_add(lambda: (controller.start(), tray.update_ui(), False)[-1])
     else:
-        log("Ready — waiting for a toggle. The model loads on first use, so "
-            "expect a few seconds before recording actually begins.")
+        # Build the recognizer up front.  It is the whole of the toggle delay
+        # and it is reused for the life of the process, so paying for it here
+        # makes every later toggle instant.
+        log("Warming up the recognizer in the background…")
+        controller.preload()
 
     Gtk.main()
     log("Shutting down")

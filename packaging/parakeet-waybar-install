@@ -42,6 +42,7 @@ else
         "format-icons": {
           "off": "󰍭",
           "idle": "󰍬",
+          "starting": "󰔟",
           "recording": "󰑊",
           "transcribing": "󰔟"
         },
@@ -74,7 +75,8 @@ else
   color: #a55555;
 }
 
-#custom-parakeet.transcribing {
+#custom-parakeet.transcribing,
+#custom-parakeet.starting {
   color: #a58855;
 }
 /* --- end parakeet --- */
