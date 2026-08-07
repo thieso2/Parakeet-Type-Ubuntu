@@ -5,6 +5,7 @@ Supports multiple ASR model profiles (Parakeet, Canary, Nemotron) with
 configurable hotkeys and VAD-segmented or true streaming transcription.
 """
 
+import atexit
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +40,37 @@ DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"
 MODELS_DIR = DATA_DIR / "models"
 MODELS_JSON = APP_DIR / "models.json"
 SAMPLE_RATE = 16000
+
+# Written at startup so a keybind can signal this exact process.  Matching on
+# `pkill -f dictation_app.py` also hits editors, shells and anything else whose
+# command line happens to mention the file.
+PID_FILE = Path(
+    os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+) / f"{APP_ID}.pid"
+
+# Logging.  Set PARAKEET_DEBUG=1 for per-partial / VAD-level detail.
+DEBUG = os.environ.get("PARAKEET_DEBUG", "") not in ("", "0")
+
+
+def log(msg: str, *, level: str = "INFO"):
+    """Timestamped line on stdout.  Called from the audio thread too, so keep
+    it to a single write and flush — the launcher may be piping to a file."""
+    ts = datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}] {level:<5} {msg}", flush=True)
+
+
+def log_debug(msg: str):
+    if DEBUG:
+        log(msg, level="DEBUG")
+
+
+def _remove_pid_file():
+    """Only clear the file if it is still ours — a newer instance may own it."""
+    try:
+        if PID_FILE.read_text().strip() == str(os.getpid()):
+            PID_FILE.unlink()
+    except (OSError, ValueError):
+        pass
 
 
 def _migrate_legacy_models():
@@ -231,6 +264,94 @@ def filter_fillers(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Physical modifier state
+# ---------------------------------------------------------------------------
+#
+# Injecting text while a modifier is still physically held turns every
+# character into a shortcut: the compositor combines the virtual keyboard's
+# keysyms with the real keyboard's modifier state, so "well" typed with SUPER
+# down fires SUPER+W, SUPER+E, ...  This bites on every stop — the final
+# segment is flushed and typed the instant the toggle key is pressed, while
+# that key and its modifiers are still down.  Wait for them to come up first.
+
+try:
+    import evdev
+    from evdev import ecodes as _ec
+
+    _MODIFIER_CODES = frozenset({
+        _ec.KEY_LEFTSHIFT, _ec.KEY_RIGHTSHIFT,
+        _ec.KEY_LEFTCTRL, _ec.KEY_RIGHTCTRL,
+        _ec.KEY_LEFTALT, _ec.KEY_RIGHTALT,
+        _ec.KEY_LEFTMETA, _ec.KEY_RIGHTMETA,
+    })
+except Exception:  # evdev missing or unusable — fall back to a fixed delay
+    evdev = None
+    _MODIFIER_CODES = frozenset()
+
+# Release every modifier on wtype's own virtual keyboard before typing.
+WTYPE_CLEAR_MODS = [
+    "-m", "shift", "-m", "capslock", "-m", "ctrl",
+    "-m", "logo", "-m", "alt", "-m", "altgr",
+]
+
+_kbd_devices = None
+
+
+def _keyboard_devices():
+    """Readable physical keyboards, opened once and cached."""
+    global _kbd_devices
+    if _kbd_devices is not None:
+        return _kbd_devices
+
+    _kbd_devices = []
+    if evdev is not None:
+        for path in evdev.list_devices():
+            try:
+                dev = evdev.InputDevice(path)
+                keys = dev.capabilities().get(_ec.EV_KEY, ())
+                if _ec.KEY_LEFTMETA in keys and _ec.KEY_A in keys:
+                    _kbd_devices.append(dev)
+            except (PermissionError, OSError):
+                continue
+    if _kbd_devices:
+        log(f"Modifier guard: watching {', '.join(d.name for d in _kbd_devices)}")
+    else:
+        log("Modifier guard: no readable keyboard (add your user to the 'input' "
+            "group); using a fixed delay before typing instead.", level="WARN")
+    return _kbd_devices
+
+
+def wait_for_modifiers_release(timeout: float = 2.0):
+    """Block until no modifier key is physically held down."""
+    devices = _keyboard_devices()
+    if not devices:
+        time.sleep(0.3)
+        return
+
+    deadline = time.monotonic() + timeout
+    announced = False
+    while time.monotonic() < deadline:
+        held = set()
+        for dev in devices:
+            try:
+                held |= _MODIFIER_CODES & set(dev.active_keys())
+            except OSError:
+                continue
+        if not held:
+            if announced:
+                log_debug("Modifiers released — typing now")
+            return
+        if not announced:
+            announced = True
+            names = sorted(_ec.KEY[c] for c in held)
+            log_debug(f"Holding text back until modifiers are up: {names}")
+        time.sleep(0.02)
+
+    log(f"Modifiers still held after {timeout:.0f}s — typing anyway, "
+        "output may be garbled.", level="WARN")
+
+
+# ---------------------------------------------------------------------------
 # Text typer
 # ---------------------------------------------------------------------------
 
@@ -243,44 +364,57 @@ class TextTyper:
 
     # -- low-level helpers --------------------------------------------------
 
+    def _paste_via_clipboard(self, text: str):
+        """wl-copy then Ctrl+V.  The paste keystroke goes through wtype — the
+        original xdotool call is X11-only and cannot reach a Wayland window."""
+        subprocess.run(["wl-copy", "--", text], timeout=5)
+        time.sleep(0.05)
+        subprocess.run(
+            ["wtype", *WTYPE_CLEAR_MODS, "-M", "ctrl", "-k", "v", "-m", "ctrl"],
+            timeout=5,
+        )
+
     def _type_raw(self, text: str):
         """Type a string into the active window (no newline safety)."""
+        # Never inject while the user still has a modifier down.
+        wait_for_modifiers_release()
         try:
-            if self._method == "clipboard":
-                subprocess.run(["wl-copy", "--", text], timeout=5)
-                import time; time.sleep(0.05)
-                subprocess.run(["xdotool", "key", "ctrl+v"], timeout=5)
-            elif self._method == "wtype":
-                subprocess.run(["wtype", "--", text], timeout=5)
+            if self._method == "wtype":
+                # -d spaces the keystrokes out; at full speed some clients drop
+                # characters.  The -m flags clear wtype's own modifier state.
+                subprocess.run(
+                    ["wtype", *WTYPE_CLEAR_MODS, "-d", "2", "--", text],
+                    timeout=15,
+                )
             elif self._method == "ydotool":
-                subprocess.run(["ydotool", "type", "--", text], timeout=5)
+                subprocess.run(["ydotool", "type", "--", text], timeout=15)
             else:
-                subprocess.run(["wl-copy", "--", text], timeout=5)
-                import time; time.sleep(0.05)
-                subprocess.run(["xdotool", "key", "ctrl+v"], timeout=5)
+                self._paste_via_clipboard(text)
         except FileNotFoundError:
-            print(f"ERROR: {self._method} not found.", file=sys.stderr)
+            log(f"{self._method} not found — text was not typed.", level="ERROR")
         except subprocess.TimeoutExpired:
-            pass
+            log(f"{self._method} timed out — text may be incomplete.", level="ERROR")
 
     def _send_backspaces(self, count: int):
         """Erase *count* characters via repeated BackSpace key presses."""
         if count <= 0:
             return
+        wait_for_modifiers_release()
         try:
             if self._method in ("ydotool",):
                 # ydotool key accepts X11 keycodes; BackSpace = 14
                 for _ in range(count):
                     subprocess.run(["ydotool", "key", "14:1", "14:0"], timeout=5)
-            elif self._method == "wtype":
-                for _ in range(count):
-                    subprocess.run(["wtype", "-k", "BackSpace"], timeout=5)
             else:
-                # clipboard method — fall back to xdotool for backspace
-                for _ in range(count):
-                    subprocess.run(["xdotool", "key", "BackSpace"], timeout=5)
+                # wtype for the clipboard method too — xdotool is X11-only.
+                # One invocation with N repeats of -k, not N processes.
+                subprocess.run(
+                    ["wtype", *WTYPE_CLEAR_MODS, "-d", "2",
+                     *(["-k", "BackSpace"] * count)],
+                    timeout=15,
+                )
         except FileNotFoundError:
-            print(f"ERROR: backspace helper not found for {self._method}.", file=sys.stderr)
+            log(f"backspace helper not found for {self._method}.", level="ERROR")
         except subprocess.TimeoutExpired:
             pass
 
@@ -448,6 +582,8 @@ class ASREngine:
         self._on_commit_partial = on_commit_partial or (lambda t: None)
         self._running = False
         self._paused = False
+        self._was_speech = False  # edge-detect VAD transitions for logging
+        self._level_warned = False  # warn once per run about clipping/silence
         self._thread = None
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()  # set = NOT paused
@@ -591,6 +727,7 @@ class ASREngine:
 
         is_streaming = self._profile.get("streaming", False)
         self._running = True
+        self._level_warned = False
 
         try:
             if is_streaming:
@@ -598,14 +735,41 @@ class ASREngine:
             else:
                 self._run_offline()
         except Exception as e:
+            log(f"Engine error: {e}", level="ERROR")
             GLib.idle_add(self._on_error, str(e))
         finally:
             self._running = False
+            self._was_speech = False
+            log("Recording stopped")
             play_beep_stop(self._config.beep_volume)
 
+    def _report_level(self, samples):
+        """Log segment level.  A clipped or near-silent input decodes to junk
+        like 'Mm.' or 'H', which looks like a model problem but is a gain
+        problem — so say which one it is."""
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.size == 0:
+            return
+        peak = float(np.abs(arr).max())
+        rms = float(np.sqrt(np.mean(arr ** 2)))
+        log_debug(f"Level: peak={peak:.3f} rms={rms:.4f}")
+
+        if peak >= 0.99 and not self._level_warned:
+            self._level_warned = True
+            log(f"Input is clipping (peak={peak:.2f}) — transcription will be "
+                "garbage. Lower the mic gain, e.g. "
+                "wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 0.25", level="WARN")
+        elif rms < 0.001 and not self._level_warned:
+            self._level_warned = True
+            log(f"Input is very quiet (rms={rms:.5f}) — check the mic gain and "
+                "that the right source is selected.", level="WARN")
+
     def _run_offline(self):
+        t0 = time.monotonic()
         recognizer = self._build_offline_recognizer()
         vad = self._build_vad()
+        log(f"Recognizer ready in {time.monotonic() - t0:.1f}s "
+            f"(profile={self._config.model_profile}, threads={self._config.num_threads})")
         chunk_duration = 0.1
         samples_per_chunk = int(SAMPLE_RATE * chunk_duration)
 
@@ -614,6 +778,7 @@ class ASREngine:
             device=device, channels=1, dtype="float32", samplerate=SAMPLE_RATE,
             blocksize=samples_per_chunk,
         ) as stream:
+            log(f"Recording started (device={device if device is not None else 'default'})")
             play_beep_start(self._config.beep_volume)
             GLib.idle_add(self._on_partial, "")
 
@@ -630,17 +795,28 @@ class ASREngine:
                 samples = audio.reshape(-1).tolist()
                 vad.accept_waveform(samples)
 
-                if vad.is_speech_detected():
+                speech = vad.is_speech_detected()
+                if speech:
                     GLib.idle_add(self._on_partial, "Listening...")
+                if speech != self._was_speech:
+                    log_debug("VAD: speech started" if speech else "VAD: speech ended")
+                    self._was_speech = speech
 
                 while not vad.empty():
                     segment = vad.front
+                    dur = len(segment.samples) / SAMPLE_RATE
+                    self._report_level(segment.samples)
+                    t_dec = time.monotonic()
                     s = recognizer.create_stream()
                     s.accept_waveform(SAMPLE_RATE, segment.samples)
                     recognizer.decode_stream(s)
                     text = s.result.text.strip()
+                    elapsed = time.monotonic() - t_dec
                     if text:
+                        log(f"Transcribed ({dur:.1f}s audio in {elapsed:.2f}s): {text!r}")
                         GLib.idle_add(self._on_text, text)
+                    else:
+                        log_debug(f"Segment of {dur:.1f}s decoded to empty text")
                     vad.pop()
 
             # Flush remaining
@@ -784,9 +960,14 @@ class DictationController:
 
     def _on_final_text(self, text: str):
         if self._config.filter_fillers:
-            text = filter_fillers(text)
+            filtered = filter_fillers(text)
+            if filtered != text:
+                log_debug(f"Fillers stripped: {text!r} -> {filtered!r}")
+            text = filtered
         if not text:
+            log_debug("Nothing left to type after filtering")
             return
+        log(f"Typing via {self._config.typer}: {text!r}")
         self._typer.type_text(text)
         if self._status_callback:
             self._status_callback("")
@@ -844,6 +1025,28 @@ class HotkeyManager:
         self._listener = keyboard.GlobalHotKeys(bindings)
         self._listener.daemon = True
         self._listener.start()
+
+        backend = keyboard.Listener.__module__.rsplit(".", 1)[-1].lstrip("_")
+        actions = {
+            self._config.hotkey_toggle: "toggle",
+            self._config.hotkey_start: "start",
+            self._config.hotkey_stop: "stop",
+            self._config.hotkey_pause: "pause",
+        }
+        log(f"Hotkeys: mode={self._config.hotkey_mode} backend={backend} "
+            f"listener={'running' if self._listener.running else 'FAILED'}")
+        for combo in bindings:
+            log(f"  bound {combo:<18} -> {actions.get(combo, '?')}")
+
+        # pynput's X11 backend reads events through Xwayland, which never sees
+        # keystrokes delivered to native Wayland windows — the grab silently
+        # does nothing there.  Say so rather than letting it look bound.
+        if backend == "xorg" and os.environ.get("WAYLAND_DISPLAY"):
+            log("Wayland session detected: the hotkeys above only fire while an "
+                "X11/Xwayland window has focus.", level="WARN")
+            log(f"Use a compositor keybind instead — send SIGUSR1 to pid "
+                f"{os.getpid()} (parakeet-toggle.sh does this; bound to SUPER+D).",
+                level="WARN")
 
     def stop(self):
         if self._listener:
@@ -1977,6 +2180,13 @@ def main():
 
     controller = DictationController(config)
 
+    profile_name = controller.profiles.get(
+        config.model_profile, {}
+    ).get("name", config.model_profile)
+    log(f"{APP_NAME} starting (pid {os.getpid()}){' [debug]' if DEBUG else ''}")
+    log(f"Model: {profile_name} | Typer: {config.typer} | Threads: {config.num_threads}")
+    log(f"Models dir: {MODELS_DIR}")
+
     # tray referenced in hotkey lambdas — assigned after creation
     tray = None
 
@@ -1994,7 +2204,33 @@ def main():
     main_window._tray = tray  # So model changes from window rebuild tray menu
     hotkey_mgr.start()
 
-    signal.signal(signal.SIGINT, lambda *_: (controller.stop(), Gtk.main_quit()))
+    # SIGTERM too, so a normal `kill` unwinds cleanly and drops the PID file
+    # instead of leaving a stale one behind.
+    _quit = lambda *_: (controller.stop(), Gtk.main_quit())
+    signal.signal(signal.SIGINT, _quit)
+    signal.signal(signal.SIGTERM, _quit)
+
+    # SIGUSR1 toggles dictation, so compositors that own the keyboard (Wayland:
+    # Hyprland, sway …) can bind a key to `pkill -USR1 -f '[d]ictation_app.py'`.
+    # pynput's global hotkeys only see X11/Xwayland events and never fire when a
+    # native Wayland window has focus.  GLib.unix_signal_add is used instead of
+    # signal.signal because the latter only runs once Gtk.main() returns to the
+    # interpreter, which can delay the handler indefinitely while idle.
+    def _on_sigusr1():
+        log("SIGUSR1 received -> toggle "
+            f"({'stopping' if controller.is_running else 'starting'})")
+        controller.toggle()
+        if tray:
+            tray.update_ui()
+        return GLib.SOURCE_CONTINUE
+
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _on_sigusr1)
+    except (ValueError, ImportError):
+        # Older glib introspection data — GLib.unix_signal_add still works.
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, _on_sigusr1)
 
     # First-run: show welcome dialog if no models are downloaded
     profiles_data = controller.profiles_data
@@ -2006,17 +2242,26 @@ def main():
             tray.update_ui()
         WelcomeDialog(profiles_data, config, _on_model_ready)
 
-    profile_name = controller.profiles.get(
-        config.model_profile, {}
-    ).get("name", config.model_profile)
-    if config.hotkey_mode == "toggle":
-        mode_desc = f"Toggle: {config.hotkey_toggle}"
+    # Open the keyboards now rather than on the first transcription, so a
+    # permissions problem shows up at startup instead of mid-sentence.
+    _keyboard_devices()
+
+    try:
+        PID_FILE.write_text(str(os.getpid()))
+        atexit.register(_remove_pid_file)
+        log(f"PID file: {PID_FILE}")
+    except OSError as e:
+        log(f"Could not write {PID_FILE}: {e}", level="WARN")
+
+    if os.environ.get("PARAKEET_AUTOSTART", "") not in ("", "0"):
+        log("PARAKEET_AUTOSTART set — starting dictation immediately")
+        GLib.idle_add(lambda: (controller.start(), tray.update_ui(), False)[-1])
     else:
-        mode_desc = f"Start: {config.hotkey_start}, Stop: {config.hotkey_stop}"
-    print(f"{APP_NAME} running. {mode_desc}. Pause: {config.hotkey_pause}")
-    print(f"Model: {profile_name} | Typer: {config.typer} | Threads: {config.num_threads}")
+        log("Ready — waiting for a toggle. The model loads on first use, so "
+            "expect a few seconds before recording actually begins.")
 
     Gtk.main()
+    log("Shutting down")
     hotkey_mgr.stop()
 
 
