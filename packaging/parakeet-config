@@ -117,7 +117,9 @@ microphone() {
         "Measure again") microphone; return ;;
         *) return ;;
     esac
-    note "Gain set. Note this is a PipeWire runtime setting and resets on reboot."
+    # WirePlumber stores per-route volume in ~/.local/state/wireplumber/
+    # default-routes and reapplies it when it starts, so this survives reboots.
+    note "Gain set — WirePlumber saves this per input route, so it persists."
 }
 
 behaviour() {
