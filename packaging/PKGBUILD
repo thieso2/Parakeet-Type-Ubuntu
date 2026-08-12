@@ -9,7 +9,7 @@
 
 pkgname=parakeet-dictation
 pkgver=1.3.0
-pkgrel=8
+pkgrel=9
 pkgdesc="On-device voice typing for Wayland using Parakeet/NeMo ASR models"
 arch=('x86_64')
 url="https://github.com/danielrosehill/Parakeet-Type-Ubuntu"

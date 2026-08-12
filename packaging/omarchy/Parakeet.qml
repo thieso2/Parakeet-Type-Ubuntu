@@ -10,25 +10,36 @@ import qs.Ui
 // (see STATE_FILE in dictation_app.py), so watch that instead of polling.
 //
 // States: off (not running) | starting | idle | recording | transcribing
+//
+// Left-click toggles dictation, right-click opens the settings TUI.
 BarIndicator {
   id: root
 
   property string dictationState: "off"
 
   readonly property bool recording: dictationState === "recording"
+  readonly property bool running: dictationState !== "off"
 
-  active: recording || dictationState === "transcribing"
-  activeText: recording ? "󰑊" : "󰔟"   // record dot / timer-sand
-  inactiveText: dictationState === "off" ? "" : "󰍬"  // microphone
-  activeTooltipText: recording ? "Dictating — Super + D to stop" : "Transcribing…"
-  inactiveTooltipText: dictationState === "off" ? "Dictation off" : "Dictation ready — Super + D"
+  // Stay in the active block whenever the app is up, not just while it records.
+  // Inactive indicators are hidden until the bar is hovered, and an icon you
+  // cannot see is an icon you cannot right-click for the settings TUI.
+  active: running
+  activeText: recording ? "󰑊"
+            : (dictationState === "transcribing" || dictationState === "starting") ? "󰔟"
+            : "󰍬"                       // record dot / timer-sand / microphone
+  inactiveText: ""                                // nothing at all when not running
+  activeTooltipText: recording ? "Dictating — Super + D to stop"
+                   : dictationState === "transcribing" ? "Transcribing…"
+                   : dictationState === "starting" ? "Loading the model…"
+                   : "Dictation ready — Super + D\nRight-click for settings"
+  inactiveTooltipText: "Dictation off"
 
   // The stock indicators render in the plain bar foreground (useActiveColor is
-  // false in BarIndicator). A live microphone deserves to stand out, so opt
-  // back in and pin it to red rather than the theme's urgent shade, which is
-  // muted enough to miss.
+  // false in BarIndicator). Opt back in so a live microphone can go red, and
+  // pin the shade rather than using the theme's urgent, which is muted enough
+  // to miss. Every other state keeps the ordinary bar foreground.
   useActiveColor: true
-  activeColor: "#ff4455"
+  activeColor: recording ? "#ff4455" : root.foreground
 
   FileView {
     id: stateFile
@@ -45,7 +56,11 @@ BarIndicator {
     onLoadFailed: root.dictationState = "off"
   }
 
-  onPressed: function() {
-    if (root.bar) root.bar.run("parakeet-toggle")
+  onPressed: function(button) {
+    if (!root.bar) return
+    if (button === Qt.RightButton)
+      root.bar.run("omarchy-launch-floating-terminal-with-presentation parakeet-config")
+    else
+      root.bar.run("parakeet-toggle")
   }
 }
