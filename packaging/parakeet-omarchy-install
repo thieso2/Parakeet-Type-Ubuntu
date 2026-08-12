@@ -1,0 +1,102 @@
+#!/bin/bash
+# Add the Parakeet indicator to the Omarchy shell bar (Quickshell).
+#
+# Omarchy's bar ships an Indicators widget whose entries are .qml files in the
+# plugin's indicators/ directory.  The packaged plugin must never be edited, so
+# this clones it into ~/.config/omarchy/plugins/<user>.indicators (Omarchy's
+# own supported mechanism) and drops Parakeet.qml in alongside the stock ones.
+#
+# Idempotent: re-running refreshes the indicator in place rather than adding a
+# second copy.  Backs up shell.json first.
+#
+#   parakeet-omarchy-install          add / update
+#   parakeet-omarchy-install --remove take it back out
+#
+# The Waybar equivalent is parakeet-waybar-install; the two are independent.
+
+set -euo pipefail
+
+QML_SRC="/usr/share/parakeet-dictation/omarchy/Parakeet.qml"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy"
+SHELL_JSON="$CONFIG_DIR/shell.json"
+PLUGIN_ROOT="$CONFIG_DIR/plugins"
+STAMP=$(date +%s)
+
+command -v omarchy >/dev/null || { echo "Omarchy not installed." >&2; exit 1; }
+[ -r "$SHELL_JSON" ] || { echo "No Omarchy shell config at $SHELL_JSON" >&2; exit 1; }
+[ -r "$QML_SRC" ] || { echo "Missing $QML_SRC — reinstall parakeet-dictation." >&2; exit 1; }
+
+# The clone is named after the user, so discover it rather than guessing.
+find_clone() {
+    local dir
+    for dir in "$PLUGIN_ROOT"/*.indicators; do
+        [ -d "$dir" ] && [ -r "$dir/manifest.json" ] || continue
+        if [ -d "$dir/indicators" ]; then echo "$dir"; return 0; fi
+    done
+    return 1
+}
+
+restart_shell() {
+    # A rescan picks up .qml edits, but manifest.json changes need a restart.
+    omarchy restart shell >/dev/null 2>&1 || true
+}
+
+cp "$SHELL_JSON" "$SHELL_JSON.bak.$STAMP"
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+
+if [ "${1:-}" = "--remove" ]; then
+    PLUGIN_DIR=$(find_clone) || { echo "No cloned indicators plugin; nothing to remove."; exit 0; }
+    PLUGIN_ID=$(jq -r '.id' "$PLUGIN_DIR/manifest.json")
+
+    rm -f "$PLUGIN_DIR/indicators/Parakeet.qml"
+
+    jq '.barWidget.schema[0].options |= [.[] | select(.value != "Parakeet")]' \
+        "$PLUGIN_DIR/manifest.json" > "$TMP" && mv "$TMP" "$PLUGIN_DIR/manifest.json"
+    TMP=$(mktemp)
+
+    # The clone itself stays: it may carry unrelated customisations.
+    jq --arg id "$PLUGIN_ID" '
+        (.bar.layout[]? | .[]? | select(.id == $id) | .items?) |=
+            (if . == null then null else [.[] | select(. != "Parakeet")] end)
+    ' "$SHELL_JSON" > "$TMP" && mv "$TMP" "$SHELL_JSON"
+
+    restart_shell
+    echo "Removed. Backup: $SHELL_JSON.bak.$STAMP"
+    exit 0
+fi
+
+if ! PLUGIN_DIR=$(find_clone); then
+    echo "Cloning the Omarchy indicators plugin…"
+    omarchy plugin clone omarchy.indicators >/dev/null
+    PLUGIN_DIR=$(find_clone) || { echo "Clone failed." >&2; exit 1; }
+fi
+PLUGIN_ID=$(jq -r '.id' "$PLUGIN_DIR/manifest.json")
+
+install -Dm644 "$QML_SRC" "$PLUGIN_DIR/indicators/Parakeet.qml"
+
+# Offer it in the bar's widget settings UI alongside the stock indicators.
+jq '
+    .barWidget.schema[0].options |=
+        (if any(.[]; .value == "Parakeet") then .
+         else [{value: "Parakeet",
+                label: "Parakeet dictation",
+                description: "Parakeet voice typing status"}] + . end)
+' "$PLUGIN_DIR/manifest.json" > "$TMP" && mv "$TMP" "$PLUGIN_DIR/manifest.json"
+TMP=$(mktemp)
+
+# An absent `items` means "show the built-in defaults", so seed the list with
+# those before appending Parakeet — otherwise enabling it would silently drop
+# every other indicator from the bar.
+jq --arg id "$PLUGIN_ID" '
+    def defaults: ["Dictation","ScreenRecording","Reminder","NightLight","Dnd","StayAwake"];
+    (.bar.layout[]? | .[]? | select(.id == $id)) |= (
+        ((if (.items // []) | length > 0 then .items else defaults end)) as $base
+        | .items = (if ($base | index("Parakeet")) then $base else ["Parakeet"] + $base end)
+    )
+' "$SHELL_JSON" > "$TMP"
+mv "$TMP" "$SHELL_JSON"
+
+restart_shell
+echo "Installed into $PLUGIN_DIR. Backup: $SHELL_JSON.bak.$STAMP"
+echo "The dot turns red while dictating; click it to toggle."

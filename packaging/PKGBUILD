@@ -9,7 +9,7 @@
 
 pkgname=parakeet-dictation
 pkgver=1.3.0
-pkgrel=7
+pkgrel=8
 pkgdesc="On-device voice typing for Wayland using Parakeet/NeMo ASR models"
 arch=('x86_64')
 url="https://github.com/danielrosehill/Parakeet-Type-Ubuntu"
@@ -31,6 +31,7 @@ makedepends=('python-pip')
 optdepends=(
   'ydotool: alternative text injection method'
   'waybar: status module (parakeet-waybar-install)'
+  'omarchy: bar indicator for the Omarchy shell (parakeet-omarchy-install)'
 )
 options=('!strip' '!debug')
 install="${pkgname}.install"
@@ -86,6 +87,7 @@ package() {
   install -Dm755 "$startdir/parakeet-mic-level"       "$pkgdir/usr/bin/parakeet-mic-level"
   install -Dm755 "$startdir/parakeet-waybar-status"   "$pkgdir/usr/bin/parakeet-waybar-status"
   install -Dm755 "$startdir/parakeet-waybar-install"  "$pkgdir/usr/bin/parakeet-waybar-install"
+  install -Dm755 "$startdir/parakeet-omarchy-install" "$pkgdir/usr/bin/parakeet-omarchy-install"
   install -Dm755 "$startdir/parakeet-download-models" "$pkgdir/usr/bin/parakeet-download-models"
 
   # Desktop entry and the Waybar snippet for manual setup
@@ -93,6 +95,12 @@ package() {
     "$pkgdir/usr/share/applications/parakeet-dictation.desktop"
   install -Dm644 "$startdir/waybar-module.json" \
     "$pkgdir/usr/share/$pkgname/waybar-module.json"
+
+  # Indicator source for the Omarchy shell bar.  parakeet-omarchy-install
+  # copies this into the user's cloned indicators plugin; the packaged Omarchy
+  # plugin tree is never touched.
+  install -Dm644 "$startdir/omarchy/Parakeet.qml" \
+    "$pkgdir/usr/share/$pkgname/omarchy/Parakeet.qml"
   install -Dm644 "$startdir/../README.md" \
     "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

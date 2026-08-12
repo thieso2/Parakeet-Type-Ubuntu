@@ -6,10 +6,13 @@ post_install() {
   1. Download a model (639 MB for the default desktop profile):
        parakeet-download-models desktop
 
-  2. Add the Waybar module:
-       parakeet-waybar-install
+  2. Add the status indicator to your bar:
+       parakeet-omarchy-install    (Omarchy shell / Quickshell bar)
+       parakeet-waybar-install     (Waybar)
 
-  3. Bind a key in ~/.config/hypr/bindings.conf:
+  3. Bind a key. Omarchy, in ~/.config/hypr/bindings.lua:
+       o.bind("SUPER + D", "Dictation", "parakeet-toggle")
+     Plain Hyprland, in ~/.config/hypr/bindings.conf:
        bindd = SUPER, D, Dictation (toggle), exec, parakeet-toggle
 
   Settings TUI:  parakeet-config
@@ -31,5 +34,6 @@ post_upgrade() {
 post_remove() {
     echo "  Config, models and logs were left in place:"
     echo "    ~/.config/parakeet-dictation  ~/.local/share/parakeet-dictation"
-    echo "  Remove the Waybar module with: parakeet-waybar-install --remove (before uninstall)"
+    echo "  Remove the bar indicator before uninstalling:"
+    echo "    parakeet-omarchy-install --remove   /   parakeet-waybar-install --remove"
 }
