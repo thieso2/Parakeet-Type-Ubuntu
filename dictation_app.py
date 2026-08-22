@@ -25,7 +25,7 @@ from ten_vad import TenVad
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3, GLib, Gtk, Gdk
+from gi.repository import AyatanaAppIndicator3, GLib, Gtk, Gdk, Pango
 
 # ---------------------------------------------------------------------------
 # Paths & constants
@@ -111,6 +111,18 @@ def _remove_state_file():
         pass
 
 
+def _power_saver_active() -> bool:
+    """True when power-profiles-daemon is in power-saver (CPU capped hard)."""
+    try:
+        out = subprocess.run(
+            ["powerprofilesctl", "get"],
+            capture_output=True, text=True, timeout=2,
+        )
+        return out.stdout.strip() == "power-saver"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 # Toasts.  The synchronous hint makes mako replace the previous Parakeet toast
 # instead of stacking one per dictation round.
 NOTIFY_TAG = "parakeet-dictation"
@@ -188,6 +200,14 @@ class AppConfig:
 
     # Strip filler words ("um", "uh", "ehm" …) before injecting text
     filter_fillers: bool = True
+
+    # Floating overlay showing the recognized text while dictation runs
+    show_preview: bool = True
+
+    # Deferred insert: while recording, recognized text only accumulates in
+    # the preview overlay; the whole session is typed at once on stop.  When
+    # False, each phrase (or partial) is typed the moment it is recognized.
+    defer_typing: bool = True
 
     # Language (for models that support it, e.g. Canary)
     language: str = "en"
@@ -632,7 +652,7 @@ class TenVadDetector:
 
 class ASREngine:
     def __init__(self, config: AppConfig, profile: dict, on_text, on_partial, on_error,
-                 on_partial_type=None, on_commit_partial=None):
+                 on_partial_type=None, on_commit_partial=None, on_stopped=None):
         self._config = config
         self._profile = profile
         self._on_text = on_text
@@ -640,6 +660,7 @@ class ASREngine:
         self._on_error = on_error
         self._on_partial_type = on_partial_type or (lambda t: None)
         self._on_commit_partial = on_commit_partial or (lambda t: None)
+        self._on_stopped = on_stopped or (lambda: None)
         self._running = False
         self._paused = False
         self._was_speech = False  # edge-detect VAD transitions for logging
@@ -679,11 +700,19 @@ class ASREngine:
         """
         if self._recognizer is None:
             t = time.monotonic()
-            self._recognizer = self._build_offline_recognizer()
+            if self._profile.get("streaming", False):
+                self._recognizer = self._build_online_recognizer()
+            else:
+                self._recognizer = self._build_offline_recognizer()
             log(f"Recognizer ready in {time.monotonic() - t:.1f}s "
                 f"(profile={self._config.model_profile}, "
-                f"threads={self._config.num_threads})")
+                f"threads={self._profile_threads()})")
         return self._recognizer
+
+    def _profile_threads(self) -> int:
+        """User thread setting, capped by the profile's own limit if any."""
+        return min(self._config.num_threads,
+                   self._profile.get("num_threads", self._config.num_threads))
 
     def preload(self):
         """Warm the recognizer in the background so the first toggle is instant."""
@@ -743,12 +772,16 @@ class ASREngine:
         import sherpa_onnx
         model_dir = self._get_model_dir()
         files = self._profile["files"]
+        # The profile may cap threads below the user setting: on SMT machines
+        # ONNX Runtime is ~2x FASTER at 4 threads than 8 for this encoder
+        # (hyperthread contention), and streaming must keep RTF < 1.
+        threads = self._profile_threads()
         return sherpa_onnx.OnlineRecognizer.from_transducer(
             encoder=str(model_dir / files["encoder"]["filename"]),
             decoder=str(model_dir / files["decoder"]["filename"]),
             joiner=str(model_dir / files["joiner"]["filename"]),
             tokens=str(model_dir / files["tokens"]["filename"]),
-            num_threads=self._config.num_threads,
+            num_threads=threads,
             sample_rate=SAMPLE_RATE,
             feature_dim=self._profile.get("feature_dim", 128),
             provider="cpu",
@@ -775,8 +808,25 @@ class ASREngine:
     def is_paused(self) -> bool:
         return self._paused
 
+    @property
+    def profile(self) -> dict:
+        return self._profile
+
     def start(self):
         if self._running:
+            return
+        if self._thread and self._thread.is_alive():
+            # The previous worker never exited — in practice the audio stack
+            # stopped answering (e.g. WirePlumber down) and the mic open is
+            # blocked inside C.  Spawning another worker would only stack a
+            # second blocked open on top of it.
+            log("Previous recording session is still stuck in the audio "
+                "backend — not starting another. Check pipewire/wireplumber.",
+                level="WARN")
+            notify("Audio backend not responding — dictation cannot start.\n"
+                   "Check PipeWire/WirePlumber.", icon="dialog-error",
+                   urgency="normal")
+            set_state("idle")
             return
         # Publish before spawning the thread: if the recognizer still has to be
         # built the bar would otherwise sit unchanged for seconds and the
@@ -841,6 +891,10 @@ class ASREngine:
             set_state("idle")
             log(f"Recording stopped ({self._phrase_count} phrase(s) transcribed)")
             play_beep_stop(self._config.beep_volume)
+            # Queued from the worker thread AFTER the flush loop above has
+            # queued its on_text calls, so (same GLib priority, FIFO) the
+            # stopped handler runs with every phrase already delivered.
+            GLib.idle_add(self._on_stopped)
 
     def _report_level(self, samples):
         """Log segment level.  A clipped or near-silent input decodes to junk
@@ -932,17 +986,30 @@ class ASREngine:
                 vad.pop()
 
     def _run_streaming(self):
-        recognizer = self._build_online_recognizer()
+        recognizer = self._get_recognizer()
         stream = recognizer.create_stream()
         chunk_duration = 0.1
         samples_per_chunk = int(SAMPLE_RATE * chunk_duration)
         partial_overwrite = self._config.partial_overwrite
+
+        if _power_saver_active():
+            # Benchmarked on this class of machine: the 0.6B streaming encoder
+            # needs RTF ~0.5 at full clocks; at power-saver's 800 MHz it is
+            # RTF ~2.5+ and falls ever further behind the microphone.
+            log("Power-saver profile active — streaming decode cannot keep up "
+                "with live audio. Plug in or switch to balanced/performance, "
+                "or use an offline (VAD) model profile.", level="WARN")
+            notify("Streaming dictation is too slow in power-saver mode — "
+                   "switch the power profile or use the desktop model.",
+                   urgency="normal")
 
         device = resolve_audio_device(self._config.audio_device)
         with sd.InputStream(
             device=device, channels=1, dtype="float32", samplerate=SAMPLE_RATE,
             blocksize=samples_per_chunk,
         ) as mic:
+            log(f"Recording started (device={device if device is not None else 'default'})")
+            set_state("recording")
             play_beep_start(self._config.beep_volume)
             GLib.idle_add(self._on_partial, "")
 
@@ -971,11 +1038,150 @@ class ASREngine:
                 if recognizer.is_endpoint(stream):
                     text = recognizer.get_result(stream).strip()
                     if text:
+                        self._phrase_count += 1
+                        log(f"Transcribed (endpoint): {text!r}")
                         if partial_overwrite:
                             GLib.idle_add(self._on_commit_partial, text)
                         else:
                             GLib.idle_add(self._on_text, text)
                     recognizer.reset(stream)
+
+
+# ---------------------------------------------------------------------------
+# Preview overlay
+# ---------------------------------------------------------------------------
+
+# The preview is a layer-shell surface so wlroots compositors (Hyprland, Sway)
+# keep it floating above tiled windows without ever giving it keyboard focus.
+# A regular window would be tiled and focused, which mid-dictation means the
+# recognized text gets typed into the preview itself.
+try:
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import GtkLayerShell
+    HAVE_LAYER_SHELL = True
+except (ValueError, ImportError):
+    HAVE_LAYER_SHELL = False
+
+
+class PreviewOverlay:
+    """Floating readout of the recognized text while dictation runs.
+
+    Shows the phrases finalized this session plus the live streaming partial,
+    ellipsized from the left so the newest words stay visible.  All methods
+    must be called from the GTK main loop."""
+
+    WIDTH_CHARS = 60
+
+    def __init__(self):
+        self._finals = ""
+        self._partial = ""
+        self._status = ""
+        self._paused = False
+        self._win = None
+        if not HAVE_LAYER_SHELL:
+            log("gtk-layer-shell not available — preview overlay disabled",
+                level="WARN")
+            return
+
+        win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        GtkLayerShell.init_for_window(win)
+        GtkLayerShell.set_layer(win, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_anchor(win, GtkLayerShell.Edge.BOTTOM, True)
+        GtkLayerShell.set_margin(win, GtkLayerShell.Edge.BOTTOM, 48)
+        GtkLayerShell.set_keyboard_mode(win, GtkLayerShell.KeyboardMode.NONE)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+        .preview-window { background: transparent; }
+        .preview-box {
+          background: rgba(20, 22, 28, 0.92);
+          border-radius: 12px;
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          padding: 10px 18px;
+        }
+        .preview-dot { color: #ff4455; font-size: 13px; }
+        .preview-dot-paused { color: #888888; font-size: 13px; }
+        .preview-text { color: #f2f2f2; font-size: 15px; }
+        """)
+        Gtk.StyleContext.add_provider_for_screen(
+            win.get_screen(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        win.get_style_context().add_class("preview-window")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        box.get_style_context().add_class("preview-box")
+        self._dot = Gtk.Label(label="●")
+        self._dot.get_style_context().add_class("preview-dot")
+        self._label = Gtk.Label()
+        self._label.get_style_context().add_class("preview-text")
+        # An ellipsizing label collapses to the ellipsis unless given a width,
+        # and the layer surface allocates the minimum — so pin both sides.
+        self._label.set_ellipsize(Pango.EllipsizeMode.START)
+        self._label.set_width_chars(self.WIDTH_CHARS)
+        self._label.set_max_width_chars(self.WIDTH_CHARS)
+        self._label.set_xalign(0.0)
+        box.pack_start(self._dot, False, False, 0)
+        box.pack_start(self._label, True, True, 0)
+        win.add(box)
+
+        # An alpha visual so the window background outside the pill's rounded
+        # corners is genuinely transparent, not black.
+        win.set_app_paintable(True)
+        visual = win.get_screen().get_rgba_visual()
+        if visual:
+            win.set_visual(visual)
+
+        self._win = win
+
+    def show_session(self):
+        """Reset the transcript and show the overlay for a new recording."""
+        if not self._win:
+            return
+        self._finals = ""
+        self._partial = ""
+        self._status = ""
+        self.set_paused(False)
+        self._refresh()
+        self._win.show_all()
+
+    def hide(self):
+        if self._win:
+            self._win.hide()
+
+    def set_partial(self, text: str):
+        self._partial = text
+        self._status = ""
+        self._refresh()
+
+    def add_final(self, text: str):
+        self._finals = f"{self._finals} {text}".strip()
+        self._partial = ""
+        self._status = ""
+        self._refresh()
+
+    def set_status(self, text: str):
+        """Transient non-transcript message (e.g. an error)."""
+        self._status = text
+        self._refresh()
+
+    def set_paused(self, paused: bool):
+        self._paused = paused
+        if not self._win:
+            return
+        ctx = self._dot.get_style_context()
+        ctx.remove_class("preview-dot" if paused else "preview-dot-paused")
+        ctx.add_class("preview-dot-paused" if paused else "preview-dot")
+        self._refresh()
+
+    def _refresh(self):
+        if not self._win:
+            return
+        if self._status:
+            text = self._status
+        else:
+            text = f"{self._finals} {self._partial}".strip()
+            if not text:
+                text = "Paused" if self._paused else "Listening…"
+        self._label.set_text(text)
 
 
 # ---------------------------------------------------------------------------
@@ -989,6 +1195,11 @@ class DictationController:
         self._profiles_data = load_model_profiles()
         self._engine = None
         self._status_callback = None
+        self._preview = None
+        # Deferred-insert buffer: phrases recognized this session, plus the
+        # newest streaming partial, typed together when recording stops.
+        self._session_parts = []
+        self._last_partial = ""
         self._rebuild_engine()
 
     def _rebuild_engine(self):
@@ -1002,11 +1213,14 @@ class DictationController:
             on_error=self._on_error,
             on_partial_type=self._on_partial_type,
             on_commit_partial=self._on_commit_partial,
+            on_stopped=self._on_engine_stopped,
         )
 
     def set_status_callback(self, cb):
         self._status_callback = cb
 
+    def set_preview(self, preview: PreviewOverlay):
+        self._preview = preview
 
     @property
     def is_running(self) -> bool:
@@ -1030,11 +1244,19 @@ class DictationController:
 
     def start(self):
         if not self._engine.is_running:
+            self._session_parts = []
+            self._last_partial = ""
+            if self._preview and self._config.show_preview:
+                self._preview.show_session()
             self._engine.start()
 
     def stop(self):
         self._engine.stop()
         self._typer.reset_partial()
+        # With deferred insert the overlay stays up until _on_engine_stopped
+        # has typed the session text.
+        if self._preview and not self._config.defer_typing:
+            self._preview.hide()
         if self._status_callback:
             self._status_callback("")
 
@@ -1054,12 +1276,23 @@ class DictationController:
         was_running = self._engine.is_running
         if was_running:
             self._engine.stop()
-        old_profile = self._config.model_profile
+            if self._preview:
+                self._preview.hide()
         self._config = new_config
         self._config.save()
         self._typer = TextTyper(new_config.typer)
-        if new_config.model_profile != old_profile or was_running:
+        # Callers (tray switcher, settings dialog) mutate the SAME AppConfig
+        # object the controller holds, so comparing model_profile against
+        # "the old config" compares it against itself.  Compare against what
+        # the engine was actually built with instead — a stale engine here
+        # means the file check runs the old profile's file list against the
+        # new profile's directory and fails on ghost files.
+        desired_profile = self._profiles_data["profiles"].get(
+            new_config.model_profile,
+            self._profiles_data["profiles"]["desktop"])
+        if self._engine.profile is not desired_profile or was_running:
             self._rebuild_engine()
+            self.preload()
 
     def _on_final_text(self, text: str):
         if self._config.filter_fillers:
@@ -1070,6 +1303,14 @@ class DictationController:
         if not text:
             log_debug("Nothing left to type after filtering")
             return
+        if self._preview:
+            self._preview.add_final(text)
+        if self._config.defer_typing:
+            self._session_parts.append(text)
+            self._last_partial = ""
+            if self._status_callback:
+                self._status_callback("")
+            return
         log(f"Typing via {self._config.typer}: {text!r}")
         self._typer.type_text(text)
         if self._status_callback:
@@ -1077,6 +1318,8 @@ class DictationController:
 
     def _on_partial_type(self, text: str):
         """Type a streaming partial into the active window (overwrite prev)."""
+        if self._config.defer_typing:
+            return  # partials stay in the overlay until stop
         if self._config.filter_fillers:
             text = filter_fillers(text)
         if text:
@@ -1086,16 +1329,65 @@ class DictationController:
         """Commit the streaming partial as final text."""
         if self._config.filter_fillers:
             text = filter_fillers(text)
+        if text and self._preview:
+            self._preview.add_final(text)
+        if self._config.defer_typing:
+            if text:
+                self._session_parts.append(text)
+            self._last_partial = ""
+            if self._status_callback:
+                self._status_callback("")
+            return
         self._typer.commit_partial(text)
         if self._status_callback:
             self._status_callback("")
 
+    # Values the engine sends through on_partial that are state markers
+    # rather than recognized text.
+    _STATUS_PARTIALS = ("", "Listening...", "Paused", "Resumed")
+
     def _on_partial(self, text: str):
         if self._status_callback:
             self._status_callback(text)
+        if text == "Paused":
+            if self._preview:
+                self._preview.set_paused(True)
+        elif text == "Resumed":
+            if self._preview:
+                self._preview.set_paused(False)
+        elif text not in self._STATUS_PARTIALS:
+            if self._preview:
+                self._preview.set_partial(text)
+            # Remembered so a phrase still open when recording stops (streaming
+            # model, no endpoint yet) makes it into the deferred insert.
+            self._last_partial = text
+
+    def _on_engine_stopped(self):
+        """Runs on the main loop after the engine thread has fully wound down
+        and every recognized phrase has been delivered."""
+        if self._config.defer_typing:
+            parts = list(self._session_parts)
+            if self._last_partial:
+                text = self._last_partial
+                if self._config.filter_fillers:
+                    text = filter_fillers(text)
+                if text:
+                    parts.append(text)
+            self._session_parts = []
+            self._last_partial = ""
+            session = " ".join(parts).strip()
+            if session:
+                log(f"Typing via {self._config.typer}: {session!r}")
+                self._typer.type_text(session)
+        if self._preview:
+            self._preview.hide()
+        if self._status_callback:
+            self._status_callback("")
 
     def _on_error(self, msg: str):
         print(f"ERROR: {msg}", file=sys.stderr)
+        if self._preview:
+            self._preview.set_status(f"Error: {msg[:60]}")
         if self._status_callback:
             self._status_callback(f"Error: {msg[:60]}")
 
@@ -1837,6 +2129,23 @@ class SettingsDialog(Gtk.Dialog):
         self._filter_fillers_check.set_active(self._config.filter_fillers)
         box.pack_start(self._filter_fillers_check, False, False, 4)
 
+        self._preview_check = Gtk.CheckButton(
+            label="Show recognized text in a floating overlay")
+        self._preview_check.set_active(self._config.show_preview)
+        self._preview_check.set_tooltip_text(
+            "A small always-on-top readout at the bottom of the screen while "
+            "dictation is recording.  Needs gtk-layer-shell.")
+        box.pack_start(self._preview_check, False, False, 4)
+
+        self._defer_check = Gtk.CheckButton(
+            label="Insert text only when dictation stops (review it in the overlay first)")
+        self._defer_check.set_active(self._config.defer_typing)
+        self._defer_check.set_tooltip_text(
+            "While recording, recognized text accumulates in the overlay; the whole "
+            "session is typed at once when you stop.  When off, each phrase is "
+            "typed the moment it is recognized.")
+        box.pack_start(self._defer_check, False, False, 4)
+
         # Night mode
         sep = Gtk.Separator()
         sep.set_margin_top(8)
@@ -1874,6 +2183,8 @@ class SettingsDialog(Gtk.Dialog):
         self._config.language = self._lang_combo.get_active_id() or "en"
         self._config.partial_overwrite = self._partial_overwrite_check.get_active()
         self._config.filter_fillers = self._filter_fillers_check.get_active()
+        self._config.show_preview = self._preview_check.get_active()
+        self._config.defer_typing = self._defer_check.get_active()
         self._config.night_mode = self._night_check.get_active()
         self._config.night_start = int(self._night_start_spin.get_value())
         self._config.night_end = int(self._night_end_spin.get_value())
@@ -2302,6 +2613,8 @@ def main():
     )
 
     main_window = MainWindow(controller, hotkey_mgr)
+
+    controller.set_preview(PreviewOverlay())
 
     tray = TrayIcon(controller, hotkey_mgr, main_window)
     main_window._tray = tray  # So model changes from window rebuild tray menu

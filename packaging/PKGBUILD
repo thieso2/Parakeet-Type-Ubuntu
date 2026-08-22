@@ -9,7 +9,7 @@
 
 pkgname=parakeet-dictation
 pkgver=1.3.0
-pkgrel=10
+pkgrel=17
 pkgdesc="On-device voice typing for Wayland using Parakeet/NeMo ASR models"
 arch=('x86_64')
 url="https://github.com/danielrosehill/Parakeet-Type-Ubuntu"
@@ -19,6 +19,7 @@ depends=(
   'python-gobject'          # GTK bindings, deliberately not vendored
   'gtk3'
   'libayatana-appindicator' # tray icon
+  'gtk-layer-shell'         # preview overlay above tiled windows
   'libc++'                  # ten-vad links libc++.so.1
   'wtype'                   # Wayland text injection
   'wl-clipboard'            # clipboard injection method
