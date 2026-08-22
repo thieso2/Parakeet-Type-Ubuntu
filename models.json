@@ -60,31 +60,32 @@
     },
     "streaming": {
       "name": "Nemotron Streaming 0.6B (int8)",
-      "description": "True real-time streaming, English only. ~631 MB download, ~2 GB RAM.",
+      "description": "True real-time streaming (560 ms, 2026-04-25 export), English only. ~464 MB download, ~2 GB RAM.",
       "recommended_for": "Real-time use on desktops",
       "hardware_label": "CPU",
       "params": "600M",
-      "size_mb": 631,
+      "size_mb": 464,
       "streaming": true,
       "feature_dim": 128,
       "model_type": "nemo_transducer",
       "decoder_type": "transducer",
+      "num_threads": 4,
       "files": {
         "encoder": {
           "filename": "encoder.int8.onnx",
-          "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemotron-speech-streaming-en-0.6b-int8-2026-01-14/resolve/main/encoder.int8.onnx"
+          "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25/resolve/main/encoder.int8.onnx"
         },
         "decoder": {
           "filename": "decoder.int8.onnx",
-          "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemotron-speech-streaming-en-0.6b-int8-2026-01-14/resolve/main/decoder.int8.onnx"
+          "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25/resolve/main/decoder.int8.onnx"
         },
         "joiner": {
           "filename": "joiner.int8.onnx",
-          "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemotron-speech-streaming-en-0.6b-int8-2026-01-14/resolve/main/joiner.int8.onnx"
+          "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25/resolve/main/joiner.int8.onnx"
         },
         "tokens": {
           "filename": "tokens.txt",
-          "url": "https://huggingface.co/csukuangfj/sherpa-onnx-nemotron-speech-streaming-en-0.6b-int8-2026-01-14/resolve/main/tokens.txt"
+          "url": "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25/resolve/main/tokens.txt"
         }
       }
     }
