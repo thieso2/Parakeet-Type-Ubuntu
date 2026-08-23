@@ -785,7 +785,12 @@ class ASREngine:
             sample_rate=SAMPLE_RATE,
             feature_dim=self._profile.get("feature_dim", 128),
             provider="cpu",
-            enable_endpoint_detection=True,
+            # With deferred insert nothing is typed until stop, so there is no
+            # reason to finalize on pauses at all: without endpoints the whole
+            # session stays one revisable stream and a thinking pause cannot
+            # freeze the transcript mid-sentence.  With live typing, endpoints
+            # are what commit text, so they stay on.
+            enable_endpoint_detection=not self._config.defer_typing,
             rule1_min_trailing_silence=2.4,
             rule2_min_trailing_silence=1.2,
             rule3_min_utterance_length=300,
@@ -1281,18 +1286,16 @@ class DictationController:
         self._config = new_config
         self._config.save()
         self._typer = TextTyper(new_config.typer)
-        # Callers (tray switcher, settings dialog) mutate the SAME AppConfig
-        # object the controller holds, so comparing model_profile against
-        # "the old config" compares it against itself.  Compare against what
-        # the engine was actually built with instead — a stale engine here
-        # means the file check runs the old profile's file list against the
-        # new profile's directory and fails on ghost files.
-        desired_profile = self._profiles_data["profiles"].get(
-            new_config.model_profile,
-            self._profiles_data["profiles"]["desktop"])
-        if self._engine.profile is not desired_profile or was_running:
-            self._rebuild_engine()
-            self.preload()
+        # Always rebuild: the cached recognizer bakes in whatever config it
+        # was built with (model, threads, endpointing-from-defer_typing), and
+        # callers mutate the SAME AppConfig object the controller holds, so
+        # "did anything relevant change?" comparisons end up comparing values
+        # against themselves.  A stale engine once checked the old profile's
+        # file list against the new profile's directory ("missing
+        # joiner.int8.onnx" on Canary).  Rebuilding is cheap; the recognizer
+        # itself re-warms in the background.
+        self._rebuild_engine()
+        self.preload()
 
     def _on_final_text(self, text: str):
         if self._config.filter_fillers:
